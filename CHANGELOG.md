@@ -11,6 +11,26 @@ PyPI (see `.github/workflows/release.yml`).
 
 ## [Unreleased]
 
+## [0.3.4] — 2026-12-04
+
+### Fixed
+
+- **A runner session did not end when the agent's work did.** When a command
+  the agent started outlived its time limit (a test runner that never exits),
+  the `claude` CLI moved it to the background, printed its result, and then
+  stayed alive for as long as that command did. The runner waited for the
+  CLI to exit, so a session whose work took three minutes held its slot
+  until the server's 30-minute limit, every time, and left the command
+  running on the machine afterwards. The runner now treats the CLI's result
+  as the end of the session, stops the CLI and everything it started, and
+  tells the CLI not to move slow commands to the background
+  (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`), so a command that overruns is
+  stopped at its limit and the agent sees that. Cancelling a task stops the
+  same whole tree.
+- The CLI now runs in a process group of its own. The first Ctrl-C in the
+  runner's terminal lets the current task finish, as documented, instead of
+  also interrupting the agent.
+
 ## [0.3.3] — 2026-11-12
 
 ### Fixed

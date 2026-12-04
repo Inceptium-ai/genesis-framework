@@ -66,7 +66,8 @@ AUTH_PROFILE = SystemProfile(
             title="Implement returning-user sign-in (login)",
             # Surface-only: matches contract/file paths ("/login") or task
             # titles ("Implement user login") — never prose references.
-            pattern=r"(log[-_]?in\b|sign[-_]?in\b|/token\b|/session\b)",
+            # Plain words too ("users can sign in"): work items state outcomes.
+            pattern=r"(log[-_ ]?in\b|sign[-_ ]?in\b|/token\b|/session\b)",
             surface_only=True,
             brief=(
                 "The app has signup + sessions but NO way for an existing user "

@@ -52,6 +52,12 @@ def _task_text(task: dict) -> str:
 
 
 def _file_paths(task: dict) -> list[str]:
+    """The files the task CHANGED (``changed_files``, known once it has
+    run) — else the ones it declared it would (``files``), for plans that
+    still carry them."""
+    changed = task.get("changed_files")
+    if changed:
+        return [str(p) for p in changed]
     files = task.get("files") or {}
     out = []
     for group in ("create", "modify"):
@@ -73,9 +79,10 @@ def classify_task(task: dict) -> dict:
 
     low_reasons = [label for pat, label in _LOW_MARKERS
                    if re.search(pat, text, re.IGNORECASE)]
-    # Files-only signal: every declared file is a test or doc.
+    # Files-only signal: every file changed (or declared) is a test or doc.
     if paths and all(_TEST_PATH.search(p) or _DOC_PATH.search(p) for p in paths):
-        low_reasons.append("all declared files are tests/docs")
+        low_reasons.append("all changed files are tests/docs" if task.get("changed_files")
+                           else "all declared files are tests/docs")
     if low_reasons:
         return {"risk": "low", "reasons": sorted(set(low_reasons))}
 

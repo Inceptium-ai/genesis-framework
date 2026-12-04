@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -33,6 +34,67 @@ from pathlib import Path
 # subprocess buffer limit so the transport isn't paused every 64 KB.
 _STREAM_LIMIT = 64 * 1024 * 1024  # 64 MB StreamReader buffer
 _READ_CHUNK = 256 * 1024  # 256 KB per read
+
+# How long the CLI gets to exit by itself once it has reported its result.
+# It stays alive for as long as a command the agent left running lives (a
+# test runner that never exits held four sessions open for 30 minutes each,
+# beta 2026-12-04), so after this the whole process tree is stopped.
+_EXIT_GRACE_S = 15.0
+
+
+def _descendants(pid: int) -> list[int]:
+    """Every process started, directly or not, by ``pid`` (POSIX `ps`)."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    children: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found: list[int] = []
+    todo = [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in found:
+                found.append(child)
+                todo.append(child)
+    return found
+
+
+async def _stderr_head(proc: asyncio.subprocess.Process) -> str:
+    if proc.stderr is None:
+        return ""
+    try:
+        raw = await asyncio.wait_for(proc.stderr.read(), timeout=5)
+    except TimeoutError:      # something that outlived the CLI holds the pipe
+        return ""
+    return raw.decode("utf-8", "replace")[:500]
+
+
+def _stop_tree(proc: asyncio.subprocess.Process) -> None:
+    """Stop the CLI and everything it started. The CLI runs each command in
+    a process group of its own, so the group signal alone does not reach
+    them: they are looked up first, while their parent is still alive."""
+    if proc.returncode is not None:
+        return
+    targets = _descendants(proc.pid) if hasattr(os, "killpg") else []
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 async def _iter_json_lines(stream: asyncio.StreamReader):
@@ -189,6 +251,17 @@ def _result_error(evt: dict) -> str:
     return str(text or evt.get("subtype") or "cli error")[:500]
 
 
+_SIGN_IN_MARKERS = ("oauth access token has expired", "authentication_error",
+                    "failed to authenticate", "please run /login")
+
+
+def _sign_in_expired(result: dict) -> bool:
+    # The CLI reports an API refusal as a "successful" turn whose text is the
+    # error, so the status is not consulted — only what it said.
+    error = (result.get("error") or "").lower()
+    return any(m in error for m in _SIGN_IN_MARKERS)
+
+
 class ClaudeDriver:
     """One task = one run(). kill() aborts the live subprocess (server-side
     cancel or a second Ctrl-C)."""
@@ -223,12 +296,16 @@ class ClaudeDriver:
     def kill(self) -> None:
         self.killed = True
         if self._proc is not None and self._proc.returncode is None:
-            self._proc.kill()
+            _stop_tree(self._proc)
 
     def _child_env(self) -> dict:
         env = dict(os.environ)
         # Force subscription auth: never let an API key take over accidentally.
         env.pop("ANTHROPIC_API_KEY", None)
+        # A command that outlives its time limit is stopped, not moved to the
+        # background: nobody is there to come back for it, and the CLI will
+        # not exit while it runs.
+        env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
         return env
 
     async def run(self, prompt: str, *, workdir: Path,
@@ -246,6 +323,21 @@ class ClaudeDriver:
                 and "no conversation found" in (result.get("error") or "").lower()):
             result = await self._run_once(prompt, workdir=workdir,
                                           resume_session=None, on_text=on_text)
+        # The CLI's sign-in can lapse in the middle of a long run (its access
+        # token is short-lived; a refresh that loses a race leaves one call
+        # with a dead token). A new process reads the login again, so try
+        # once more before giving up — and if it is really signed out, say
+        # what to do instead of handing the owner a raw 401.
+        if _sign_in_expired(result) and not self.killed:
+            result = await self._run_once(prompt, workdir=workdir,
+                                          resume_session=result.get("session_id"),
+                                          on_text=on_text)
+            if _sign_in_expired(result):
+                result["status"] = "failed"     # no work was done
+                result["error"] = (
+                    "The Claude sign-in on this machine has expired. Run "
+                    "`claude` in a terminal, sign in again (/login), then "
+                    "resume the run. No code was at fault.")
         return result
 
     async def _run_once(self, prompt: str, *, workdir: Path,
@@ -282,6 +374,8 @@ class ClaudeDriver:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=_STREAM_LIMIT,
+                # Its own process group, so the tree can be stopped whole.
+                start_new_session=True,
             )
         except FileNotFoundError:
             return {"status": "failed", "session_id": None,
@@ -293,6 +387,7 @@ class ClaudeDriver:
         session_id: str | None = None
         status = "failed"
         error: str | None = None
+        reported = False        # the CLI's final result message has arrived
 
         assert proc.stdout is not None
         try:
@@ -320,9 +415,19 @@ class ClaudeDriver:
                     status = "completed" if evt.get("subtype") == "success" else "failed"
                     if evt.get("is_error"):
                         error = _result_error(evt)
+                    # The session is over: the result is its last word. Do
+                    # not wait on the stream, which stays open for as long
+                    # as anything the agent started is still running.
+                    reported = True
+                    break
+            if reported:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_EXIT_GRACE_S)
+                except TimeoutError:
+                    _stop_tree(proc)
             await proc.wait()
         except asyncio.CancelledError:
-            proc.kill()
+            _stop_tree(proc)
             raise
         finally:
             self._proc = None
@@ -333,9 +438,7 @@ class ClaudeDriver:
         elif proc.returncode not in (0, None) and status != "completed":
             status = "failed"
             if error is None:
-                err = (await proc.stderr.read()).decode("utf-8", "replace") \
-                    if proc.stderr else ""
-                error = err[:500] or f"claude exited {proc.returncode}"
+                error = await _stderr_head(proc) or f"claude exited {proc.returncode}"
 
         usage["duration_s"] = time.monotonic() - started
         return {"status": status, "session_id": session_id,
